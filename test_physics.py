@@ -1,7 +1,10 @@
 """
-Physics checks that do not depend on the ML model.   Run:  python test_physics.py
+Physics checks (sections 1-8 use a stub section model; section 9 checks the NeuralFoil section model).
+Run:  python test_physics.py
 Each check compares our code with a closed-form or textbook value.
 """
+import os
+
 import numpy as np
 
 import aero_core as ac
@@ -92,6 +95,59 @@ def main():
     cl0, cl8 = sol.surface(0)[1], sol.surface(8)[1]
     ok &= check("panel lift slope (/rad), 2pi(1+0.77t)", (cl8 - cl0) / np.radians(8), 2 * np.pi * (1 + 0.77 * 0.12), 0.1)
     ok &= check("NACA 2412 CM c/4 (literature about -0.05)", sol.surface(2)[2], -0.05, 0.015)
+
+    # 9. The NeuralFoil section model (what the app uses by default)
+    try:
+        nfs = ac.NeuralFoilSection()
+    except ImportError:
+        print("SKIP  section 9: neuralfoil is not installed")
+        nfs = None
+    if nfs is not None:
+        import warnings
+        warnings.filterwarnings("ignore")
+        sym = ac.naca_camber(0.0, 0.4)
+        al = np.array([-4.0, -2.0, 2.0, 4.0])
+        clp = nfs.predict(sym, 0.12, al, 2e5)[0]
+        ok &= check("symmetric section CL(alpha=0)", float(nfs.predict(sym, 0.12, 0.0, 2e5)[0][0]), 0.0, 0.01)
+        ok &= check("symmetric section antisymmetry CL(+4)+CL(-4)", float(clp[3] + clp[0]), 0.0, 0.02)
+        a_grid = np.arange(-6.0, 8.1, 1.0)
+        c2412 = nfs.predict(ac.naca_camber(0.02, 0.4), 0.12, a_grid, 5e5)[0]
+        a0 = float(np.interp(0.0, c2412, a_grid))
+        ok &= check("NACA 2412 zero-lift angle (deg, literature about -2.1)", a0, -2.1, 0.6)
+        # batching must equal one-by-one evaluation (array Reynolds numbers)
+        cam3 = ac.naca_camber(0.04, 0.4)
+        A, R_ = np.array([0.0, 2.0, 4.0, 6.0]), np.array([6e4, 9e4, 1.2e5, 1.5e5])
+        batch = nfs.predict(cam3, 0.10, A, R_)
+        one = [nfs.predict(cam3, 0.10, a_, r_) for a_, r_ in zip(A, R_)]
+        ok &= check("batched vs single call, max |dCL|", float(np.abs(batch[0] - np.array([o[0][0] for o in one])).max()), 0.0, 1e-9)
+        ok &= check("batched vs single call, max |dCD|", float(np.abs(batch[1] - np.array([o[1][0] for o in one])).max()), 0.0, 1e-9)
+        # the wrapper must give exactly what a direct NeuralFoil call gives for the same coordinates
+        import neuralfoil as nf
+        co = ac.airfoil_coordinates(cam3, 0.10, n=80)[0]
+        ref = nf.get_aero_from_coordinates(co, A, R_, model_size="large")
+        ok &= check("wrapper vs direct NeuralFoil, max |dCL|", float(np.abs(batch[0] - ref["CL"]).max()), 0.0, 1e-9)
+        # the full 3-D chain runs on it and gives sane numbers
+        pf = ac.Planform(span=1.2, c_root=0.2, c_tip=0.14)
+        W = 0.9 * ac.G
+        perf = ac.wing_performance(pf, nfs, cam3, 0.10, 11.0, W, 0.0009)
+        sane = bool(np.isfinite(perf["ld"]) and 3 < perf["ld"] < 40 and 0 < perf["cd_profile"] < 0.05 and 0.85 < perf["ll"]["e"] <= 1.0)
+        print(f"{'PASS' if sane else 'FAIL'}  wing_performance on NeuralFoil: L/D {perf['ld']:.1f}, CD profile {perf['cd_profile']:.4f}, e {perf['ll']['e']:.3f}")
+        ok &= sane
+        rows = ac.search_airfoils(nfs, perf["cl_req"], 1.2e5)
+        good = [r for r in rows if r["ok"]]
+        print(f"{'PASS' if good else 'FAIL'}  airfoil search returns candidates ({len(rows)} evaluated, {len(good)} meet the stall margin)")
+        ok &= bool(good)
+        # fallback: if NeuralFoil cannot be imported the loader must return the trained surrogate
+        if os.path.exists(ac.MODEL_PATH):
+            orig = ac.NeuralFoilSection.__init__
+            def boom(self, *a, **k): raise ImportError("simulated")
+            ac.NeuralFoilSection.__init__ = boom
+            try:
+                fb = ac.load_section_model()
+            finally:
+                ac.NeuralFoilSection.__init__ = orig
+            print(f"{'PASS' if isinstance(fb, ac.Surrogate) else 'FAIL'}  loader falls back to the surrogate when NeuralFoil is unavailable")
+            ok &= isinstance(fb, ac.Surrogate)
 
     print("\nALL PASSED" if ok else "\nSOME CHECKS FAILED")
     raise SystemExit(0 if ok else 1)

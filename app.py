@@ -39,17 +39,24 @@ BLUE, ORANGE, GREEN, RED, GREY, PURPLE = "#2a6fdb", "#e8833a", "#2f9e6b", "#d645
 TEMPLATE = "plotly_white"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-if not os.path.exists(ac.MODEL_PATH):
-    st.error("Trained model not found. Run `python train_model.py` once (3-6 minutes), then reload this page.")
-    st.stop()
-
-
 @st.cache_resource
-def load_surrogate():
-    return ac.Surrogate()
+def load_models():
+    """SEC = section model used by every calculation (NeuralFoil if installed, else the trained surrogate).
+    SURR = the gradient-boosting surrogate, used by the 'Model & trust' view (None if not trained)."""
+    try:
+        sec = ac.load_section_model()
+    except RuntimeError as e:
+        return None, None, str(e)
+    surr = ac.Surrogate() if os.path.exists(ac.MODEL_PATH) else None
+    return sec, surr, None
 
 
-SEC = load_surrogate()
+SEC, SURR, _err = load_models()
+if SEC is None:
+    st.error(_err)
+    st.stop()
+USING_NF = isinstance(SEC, ac.NeuralFoilSection)
+SEC_LABEL = "NeuralFoil" if USING_NF else "ML surrogate"
 
 # ----------------------------------------------------------------------------------------------
 # Sidebar: all inputs
@@ -101,7 +108,7 @@ with st.sidebar.expander("4. Mass and balance", expanded=False):
     target_sm = st.slider("Target static margin (% MAC)", 5, 25, 12, 1) / 100
 
 cfg = dict(
-    ver=4,   # bump when aero_core changes: st.cache_data is keyed on inputs, not code
+    ver=5, engine=SEC_LABEL,   # bump ver when aero_core changes: st.cache_data is keyed on inputs, not code
     mode=mode, m=m_pct / 100, p=p_pct / 100, cust=cust, t=t_pct / 100,
     span=span_cm / 100, cr=cr_cm / 100, ct=min(ct_cm, cr_cm) / 100, sweep=sweep, washout=washout, dihedral=dihedral,
     v=v, par=par_cm2 * 1e-4, dens=dens,
@@ -168,7 +175,7 @@ def analyze(c: dict):
     x_ball = min(x for _, _, x in c["comp"])
     ballast = ac.mass_to_move_cg(mass, x_cg, x_target, x_ball)
 
-    # ---- ML airfoil search at this flight condition
+    # ---- airfoil search at this flight condition
     rows = ac.search_airfoils(SEC, perf["cl_req"], re_mac)
     ok = sorted([r for r in rows if r["ok"]], key=lambda r: r["cd"])
     best = ok[0] if ok else None
@@ -216,18 +223,18 @@ st.markdown(f"""
     <span>Static margin <b>{R['sm']*100:.0f}% ({'stable' if R['sm'] > 0.05 else ('marginal' if R['sm'] > 0 else 'UNSTABLE')})</b></span>
   </div>
   <div class="hero-d">Camber + wing geometry → lift, drag, centre of gravity, stability, 3-D model and design advice.
-  ML surrogate for section aerodynamics · lifting-line theory for the 3-D wing · panel method for flow visualisation.</div>
+  {SEC_LABEL} for section aerodynamics · lifting-line theory for the 3-D wing · panel method for flow visualisation.</div>
 </div>""", unsafe_allow_html=True)
 
 for w in R["warn"]:
-    st.warning(f"Outside ML training range: {w}. Predictions here are extrapolations; treat them with caution.")
+    st.warning(f"{w[0].upper() + w[1:]}. Predictions here are not checked against data; treat them with caution.")
 
 if perf["ratio_max"] >= 1.0:
     st.error(f"Stalled at {cfg['v']:.1f} m/s: the wing cannot generate enough lift for this weight. Results below are not physically valid. "
              f"Stall speed is about {R['v_stall']:.1f} m/s.")
 if cfg["sweep"] > 10:
     st.warning("Sweep above 10°: the lifting-line model ignores sweep effects on lift slope and stall; treat results as rough.")
-NAMES = ["🛩️ Aircraft model", "📋 Results & advice", "📐 Airfoil & polars", "⚖️ Wing, CG & balance", "🎬 Flow animation", "🧠 ML model & trust"]
+NAMES = ["🛩️ Aircraft model", "📋 Results & advice", "📐 Airfoil & polars", "⚖️ Wing, CG & balance", "🎬 Flow animation", "🧠 Model & trust"]
 V_MODEL, V_RES, V_AIR, V_WING, V_ANIM, V_ML = NAMES
 # A segmented selector (not st.tabs): only the chosen view is built, so 3-D plots are never laid out while hidden.
 view = st.segmented_control("View", NAMES, default=NAMES[0], label_visibility="collapsed", key="view") or NAMES[0]
@@ -325,10 +332,10 @@ if view == V_RES:
         a.metric("Power to hold level flight", f"{perf['drag']*cfg['v']:.1f} W", "aerodynamic, before motor/prop losses", delta_color="off", delta_arrow="off")
         b.metric("Tail load for trim", f"{R['Lt']/ac.G*1000:+.0f} gf", "+ = tail lifts up", delta_color="off", delta_arrow="off")
     with st.expander("What the numbers assume (read before trusting them)"):
-        st.markdown("""
-- **Section CL/CD/CM** come from a gradient-boosting surrogate trained on XFOIL-like data (see the *ML model* tab for validation on unseen airfoils).
+        st.markdown(f"""
+- **Section CL/CD/CM** come from {SEC_LABEL}, an XFOIL-derived model, **not** a wind tunnel. Against UIUC wind-tunnel data it **over-predicts lift by roughly 0.05-0.1** in cruise, so L/D and sink rate are optimistic (see the *Model & trust* view).
 - **3-D wing**: Glauert lifting-line theory, straight tapered wing, small sweep. It is linear, so it is **not valid past the first section stall**.
-- **Drag** = ML profile drag integrated over the span + induced drag + a *parasitic area you enter*. The fuselage/tail drag is your estimate, not computed.
+- **Drag** = section profile drag integrated over the span + induced drag + a *parasitic area you enter*. The fuselage/tail drag is your estimate, not computed.
 - **Static margin** uses the standard neutral-point formula with a Helmbold tail slope and downwash gradient 2a/(πAR). Fuselage destabilising effect is **ignored**, so real models are usually a little less stable than shown.
 - Sea-level air, no propeller slipstream, no ground effect, rigid wing.
 - This tool *ranks and explains* design choices. Confirm anything important with a hand-launched glide test and, if possible, measured data.
@@ -372,12 +379,12 @@ if view == V_AIR:
     wp = R["wp"]
     fig = make_subplots(rows=2, cols=2, subplot_titles=("Lift curve", "Drag vs angle of attack", "Drag polar", "Glide ratio L/D"),
                         vertical_spacing=0.16)
-    fig.add_trace(go.Scatter(x=R["alphas"], y=R["cl_sec"], name="Section (ML, viscous)", line=dict(color=BLUE, width=3)), 1, 1)
+    fig.add_trace(go.Scatter(x=R["alphas"], y=R["cl_sec"], name=f"Section ({SEC_LABEL}, viscous)", line=dict(color=BLUE, width=3)), 1, 1)
     fig.add_trace(go.Scatter(x=R["alphas"], y=R["panel_cl"], name="Section (panel, inviscid)", line=dict(color=GREY, dash="dot")), 1, 1)
     fig.add_trace(go.Scatter(x=R["alphas"], y=2 * np.pi * np.radians(R["alphas"] - R["a0_thin"]), name="Thin-airfoil theory",
                              line=dict(color=GREY, dash="dash")), 1, 1)
     fig.add_trace(go.Scatter(x=wp["alpha"], y=wp["CL"], name="Finite wing (lifting line)", line=dict(color=ORANGE, width=3)), 1, 1)
-    fig.add_trace(go.Scatter(x=R["alphas"], y=R["cd_sec"], name="Section CD (ML)", line=dict(color=BLUE, width=3), showlegend=False), 1, 2)
+    fig.add_trace(go.Scatter(x=R["alphas"], y=R["cd_sec"], name=f"Section CD ({SEC_LABEL})", line=dict(color=BLUE, width=3), showlegend=False), 1, 2)
     fig.add_trace(go.Scatter(x=wp["alpha"], y=wp["CDp"], name="Wing profile CD", line=dict(color=GREEN), showlegend=False), 1, 2)
     fig.add_trace(go.Scatter(x=wp["alpha"], y=wp["CDi"], name="Wing induced CD", line=dict(color=PURPLE), showlegend=False), 1, 2)
     fig.add_trace(go.Scatter(x=wp["alpha"], y=wp["CD"], name="Total CD (incl. fuselage)", line=dict(color=ORANGE, width=3), showlegend=False), 1, 2)
@@ -500,7 +507,7 @@ if view == V_WING:
     with c4:
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=eta[o], y=perf["cl_local"][o], mode="lines+markers", name="local cl (cruise)", line=dict(color=ORANGE, width=3)))
-        fig.add_trace(go.Scatter(x=eta[o], y=perf["clmax_local"][o], mode="lines", name="local clmax (ML)", line=dict(color=RED, dash="dash")))
+        fig.add_trace(go.Scatter(x=eta[o], y=perf["clmax_local"][o], mode="lines", name="local clmax (section model)", line=dict(color=RED, dash="dash")))
         fig.update_xaxes(title="spanwise position 0 = root, 1 = tip")
         fig.update_yaxes(title="section lift coefficient")
         tip = "TIP-STALL RISK" if (perf["first_stall_y"] / (pf.span / 2) > 0.7 and perf["ratio_max"] > 0.6) else "stall margin"
@@ -701,8 +708,42 @@ if view == V_ANIM:
 # Tab 5: ML model & trust
 # ----------------------------------------------------------------------------------------------
 if view == V_ML:
-    rep = SEC.meta["report"]
-    st.subheader("How the ML model was built and checked")
+    st.subheader("Which section model is in use, and how far to trust it")
+    if USING_NF:
+        st.markdown("""
+**In use: NeuralFoil, called directly** on the airfoil built from your camber line (NACA-4 thickness distribution, your max thickness).
+NeuralFoil is a neural network trained on XFOIL results by its author; it is a *model*, not a wind tunnel.
+The gradient-boosting surrogate from earlier versions of this project is kept below as a comparison, and is used automatically if `neuralfoil` is not installed.
+""")
+    else:
+        st.warning("NeuralFoil is not installed, so the app is using the gradient-boosting surrogate. `pip install neuralfoil` is recommended: "
+                   "against wind-tunnel data it ranked airfoils clearly better (see the table below).")
+    st.markdown("**Checked against real wind-tunnel data** (UIUC Low-Speed Airfoil Tests, Vols 1-3: 8,155 points, 73 airfoils, Re about 4e4-5e5; full detail in `validation_uiuc.ipynb`).")
+    val = pd.DataFrame({
+        "Check (cruise band: CL 0.2-0.9, Re ≥ 1e5)": ["Lift CL, median abs error (limit 0.08)", "Drag CD, median relative error (limit 25%)",
+                                                      "Moment CM, median abs error (limit 0.02; reference point unconfirmed)",
+                                                      "Zero-lift angle, mean abs error", "Ranking airfoils by best L/D (Spearman, 1 = perfect)"],
+        "NeuralFoil, as used here": ["0.081 (misses the limit by 0.0005)", "9.8%", "0.012", "0.57°", "0.83"],
+        "Gradient-boosting surrogate": ["0.099 (fails)", "8.3%", "0.012", "0.64°", "0.63"],
+    })
+    st.dataframe(val, hide_index=True, width="stretch")
+    st.markdown("""
+**What this means for you**
+- **Lift is optimistic.** Both models over-predict section CL by roughly 0.05-0.1 in cruise (equivalent to about half a degree of angle of attack).
+  So treat predicted **L/D and sink rate as upper-bound estimates**, and expect real stall at a slightly lower angle than shown.
+- **Trends and rankings are usable, absolute numbers are not exact.** Comparing two designs is far safer than quoting one number.
+- **The airfoil search is a suggestion, not a verdict.** It is a better ranker than before, but a Spearman of 0.83 still leaves room for the wrong pick between close candidates.
+- This checks the **section** only. The wing, centre of gravity and whole-aircraft performance have not been compared with a flight: do a glide test.
+- The UIUC airfoils are not independent designs (repeat builds and close relatives), and tunnel corrections and the moment reference point were not confirmed.
+""")
+    if SURR is None:
+        st.info("The gradient-boosting surrogate is not trained in this folder (`python train_model.py`), so its report is not shown.")
+        st.stop()
+    st.divider()
+    rep = SURR.meta["report"]
+    st.subheader("The gradient-boosting surrogate (kept for comparison / fallback): how it was built and checked")
+    st.caption("This section describes the surrogate's own test, on airfoils generated by the same random generator it was trained on, with NeuralFoil as the answer key. "
+               "That is a self-consistency test, not a test against reality.")
     st.markdown(f"""
 **Task.** Predict section **CL, CD, CM** from the camber shape (height sampled at 6 chord positions), thickness, angle of attack and Reynolds number.
 **Data.** {rep['n_rows']:,} labelled rows from thousands of random airfoils (NACA-4 family and free-form incl. reflex camber), labelled by *{rep['teacher']}*.
@@ -772,6 +813,6 @@ if view == V_ML:
 - It does not know about surface roughness, balsa sheeting steps, flaps, or turbulators.
 
 **How you could extend / validate it (good project steps):** (1) fly a controlled glide test and compare measured sink rate and glide angle with the L/D predicted here;
-(2) compare a few sections with published low-Re wind-tunnel polars (e.g. UIUC Low-Speed Airfoil Tests); (3) add a neural-network model and compare with the boosting model;
+(2) compare a few sections with published low-Re wind-tunnel polars (e.g. UIUC Low-Speed Airfoil Tests); (3) retrain the surrogate with richer shape features (thickness position, leading-edge radius) and compare it with NeuralFoil;
 (4) add prediction intervals with an ensemble.
 """)

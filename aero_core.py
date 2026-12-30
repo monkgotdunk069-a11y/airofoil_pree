@@ -1,5 +1,5 @@
 """
-aero_core.py  --  physics + ML wrapper for the NCC Aeromodelling Analyzer
+aero_core.py  --  physics + section-model wrapper for the NCC Aeromodelling Analyzer
 =========================================================================
 
 Layers (each one can be checked independently):
@@ -8,12 +8,14 @@ Layers (each one can be checked independently):
 2. Panel method  : Hess-Smith source/vortex panels (inviscid 2-D).  Used for the
                    Cp distribution and the airflow animation.  Validated against
                    thin-airfoil theory in `self_test()`.
-3. ML surrogate  : gradient-boosting model trained in train_model.py.  Predicts
-                   viscous section CL, CD, CM from camber shape, thickness, alpha, Re.
-4. Wing (3-D)    : Glauert lifting-line theory with the ML section data -> CL, induced
+3. Section model: viscous section CL, CD, CM from camber, thickness, alpha, Re.
+                   Default = NeuralFoil called directly (NeuralFoilSection). The
+                   gradient-boosting surrogate trained in train_model.py (Surrogate) is
+                   kept as a fallback and for comparison; see validation_uiuc.ipynb.
+4. Wing (3-D)    : Glauert lifting-line theory with the section data -> CL, induced
                    drag, spanwise loading, tip-stall check.
 5. Balance       : centre of gravity, aerodynamic centre, neutral point, static margin.
-6. Advice        : rule-based suggestions + ML-based airfoil search.
+6. Advice        : rule-based suggestions + model-based airfoil search.
 
 Axes: x aft (from root leading edge), y to the right wing tip, z up.  SI units unless
 the name says otherwise.
@@ -271,6 +273,7 @@ def make_features(camber_h, t, alpha_deg, re, a0_thin):
 
 class Surrogate:
     """Section aerodynamics from the trained model: CL, CD, CM(c/4) vs (shape, alpha, Re)."""
+    name = "ML surrogate (gradient-boosted trees)"
 
     def __init__(self, path=MODEL_PATH):
         import joblib
@@ -312,6 +315,91 @@ class Surrogate:
         if not r["alpha"][0] <= alpha_deg <= r["alpha"][1]:
             msgs.append(f"angle of attack {alpha_deg:.1f} deg outside training range")
         return msgs
+
+
+class NeuralFoilSection:
+    """Section aerodynamics from NeuralFoil called directly on the airfoil built from the user's camber line
+    (camber + NACA-4 thickness distribution).  Same interface as Surrogate, so the 3-D layers do not care which is used.
+
+    Why this replaced the gradient-boosting surrogate as the default: against UIUC wind-tunnel data
+    (validation_uiuc.ipynb) it ranked airfoils by best L/D clearly better (Spearman 0.83 vs 0.63; paired bootstrap
+    excludes zero), it is faster (about 5 ms per 25-angle polar vs about 38 ms), and it needs no training step.
+    It is NOT wind-tunnel truth: it over-predicts lift by roughly 0.07 in the cruise band, which is inherited
+    from NeuralFoil (the same bias is present with the full real coordinates).
+    """
+    name = "NeuralFoil (direct)"
+    CONF_MIN = 0.7          # same analysis_confidence threshold the training data was filtered with
+
+    def __init__(self, model_size="large"):
+        import neuralfoil as nf          # raises ImportError if not installed -> caller falls back
+        self._nf = nf
+        self.model_size = model_size
+        # Range the app was CHECKED on (UIUC data covers Re 4e4-5e5); NeuralFoil itself accepts more.
+        self.meta = {"ranges": dict(max_camber=0.09, t=(0.04, 0.18), re=(3e4, 6e5), alpha=(-6.0, 18.0))}
+        self._cache = {}
+
+    def _coords(self, camber: Camber, t):
+        key = (round(float(t), 6), tuple(np.round(camber.y(np.linspace(0.0, 1.0, 41)), 7)))
+        c = self._cache.get(key)
+        if c is None:
+            if len(self._cache) > 256:
+                self._cache.clear()
+            c = airfoil_coordinates(camber, float(t), n=80)[0]
+            self._cache[key] = c
+        return c
+
+    def _run(self, camber, t, alpha_deg, re):
+        import warnings
+        a, r = np.broadcast_arrays(np.atleast_1d(np.asarray(alpha_deg, float)), np.atleast_1d(np.asarray(re, float)))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = self._nf.get_aero_from_coordinates(self._coords(camber, t), a.ravel(), r.ravel(), model_size=self.model_size)
+        return res, a.shape
+
+    def predict(self, camber: Camber, t, alpha_deg, re):
+        res, shp = self._run(camber, t, alpha_deg, re)
+        return (np.asarray(res["CL"]).reshape(shp), np.maximum(np.asarray(res["CD"]).reshape(shp), 1e-4),
+                np.asarray(res["CM"]).reshape(shp))
+
+    def predict_grid(self, camber: Camber, t, alphas, res):
+        """CL, CD, CM on alphas x res in ONE call; arrays shaped (len(res), len(alphas))."""
+        alphas = np.asarray(alphas, float); res = np.atleast_1d(np.asarray(res, float))
+        cl, cd, cm = self.predict(camber, t, np.tile(alphas, len(res)), np.repeat(res, len(alphas)))
+        shp = (len(res), len(alphas))
+        return cl.reshape(shp), cd.reshape(shp), cm.reshape(shp)
+
+    def confidence(self, camber: Camber, t, alpha_deg, re):
+        res, shp = self._run(camber, t, alpha_deg, re)
+        return np.asarray(res["analysis_confidence"]).reshape(shp)
+
+    def out_of_range(self, camber: Camber, t, alpha_deg, re):
+        r = self.meta["ranges"]
+        msgs = []
+        mc, _ = camber_descriptors(camber)
+        if abs(mc) > r["max_camber"] * 1.02:
+            msgs.append(f"camber {abs(mc)*100:.1f}% is beyond the range checked ({r['max_camber']*100:.0f}%)")
+        if not r["t"][0] <= t <= r["t"][1]:
+            msgs.append(f"thickness {t*100:.1f}% outside the range checked {r['t'][0]*100:.0f}-{r['t'][1]*100:.0f}%")
+        if not r["re"][0] <= re <= r["re"][1]:
+            msgs.append(f"Reynolds number {re:.2e} outside the range checked {r['re'][0]:.0e}-{r['re'][1]:.0e}")
+        if not r["alpha"][0] <= alpha_deg <= r["alpha"][1]:
+            msgs.append(f"angle of attack {alpha_deg:.1f} deg outside the range checked")
+        conf = float(self.confidence(camber, t, alpha_deg, re).ravel()[0])
+        if conf < self.CONF_MIN:
+            msgs.append(f"NeuralFoil reports low confidence ({conf:.2f}) at this operating point")
+        return msgs
+
+
+def load_section_model(prefer="neuralfoil"):
+    """Default section model: NeuralFoil called directly. Falls back to the trained surrogate if neuralfoil is not installed."""
+    if prefer == "neuralfoil":
+        try:
+            return NeuralFoilSection()
+        except ImportError:
+            pass
+    if os.path.exists(MODEL_PATH):
+        return Surrogate()
+    raise RuntimeError("No section model available: `pip install neuralfoil` (recommended) or run `python train_model.py`.")
 
 
 # --------------------------------------------------------------------------
@@ -358,8 +446,8 @@ class Planform:
         return self.washout_deg * np.abs(y) / (self.span / 2)
 
 
-def section_slopes(pf: Planform, sec: Surrogate, camber, t, v, n=24):
-    """Section lift slope a0 (/rad) and zero-lift angle alpha0 (rad) at each lifting-line station (one ML call)."""
+def section_slopes(pf: Planform, sec, camber, t, v, n=24):
+    """Section lift slope a0 (/rad) and zero-lift angle alpha0 (rad) at each lifting-line station (one model call)."""
     th = (np.arange(1, n + 1)) * np.pi / 2 / n
     y = -pf.span / 2 * np.cos(th)
     c = pf.chord(y)
@@ -373,8 +461,8 @@ def section_slopes(pf: Planform, sec: Surrogate, camber, t, v, n=24):
 
 
 
-def lifting_line(pf: Planform, sec: Surrogate, camber, t, v, alpha_root_deg=None, cl_target=None, n=24, sd=None):
-    """Glauert lifting line with section slope/zero-lift angle taken from the ML model at each
+def lifting_line(pf: Planform, sec, camber, t, v, alpha_root_deg=None, cl_target=None, n=24, sd=None):
+    """Glauert lifting line with section slope/zero-lift angle taken from the section model at each
     station's own Reynolds number.  Returns a dict.  Provide alpha_root_deg OR cl_target (wing CL)."""
     th = (np.arange(1, n + 1)) * np.pi / 2 / n
     y = -pf.span / 2 * np.cos(th)
@@ -414,7 +502,7 @@ def lifting_line(pf: Planform, sec: Surrogate, camber, t, v, alpha_root_deg=None
                 cl_local=cl_local, alpha_eff=np.degrees(alpha_eff), CL_slope=slope, CL0=CL0, th=th)
 
 
-def section_clmax(sec: Surrogate, camber, t, re_arr):
+def section_clmax(sec, camber, t, re_arr):
     """Max section CL over alpha. Evaluated on 5 Reynolds numbers spanning the wing and interpolated to each station
     (chord, hence Re, varies smoothly), so the model is called on ~100 rows instead of ~1000."""
     re_arr = np.atleast_1d(np.asarray(re_arr, float))
@@ -428,13 +516,13 @@ def section_clmax(sec: Surrogate, camber, t, re_arr):
     return np.interp(re_arr, re_g, cmax), np.interp(re_arr, re_g, amax)
 
 
-def wing_performance(pf: Planform, sec: Surrogate, camber, t, v, weight_n, cd_par_area_m2):
+def wing_performance(pf: Planform, sec, camber, t, v, weight_n, cd_par_area_m2):
     """Cruise point for level flight at speed v: alpha, CL, CD breakdown, L/D, stall margin."""
     S = pf.area
     q = 0.5 * RHO * v**2
     cl_req = weight_n / (q * S)
     ll = lifting_line(pf, sec, camber, t, v, cl_target=cl_req)
-    # profile drag integrated along the span (ML section CD at each station's effective alpha and Re)
+    # profile drag integrated along the span (section CD at each station's effective alpha and Re)
     cd_sec = sec.predict(camber, t, ll["alpha_eff"], ll["re"])[1]
     y_half = np.abs(ll["y"])
     order = np.argsort(y_half)
@@ -457,7 +545,7 @@ def wing_performance(pf: Planform, sec: Surrogate, camber, t, v, weight_n, cd_pa
                 first_stall_y=float(abs(ll["y"][i_first])), cl_stall=cl_stall)
 
 
-def wing_polar(pf: Planform, sec: Surrogate, camber, t, v, alphas, cd_par_area_m2):
+def wing_polar(pf: Planform, sec, camber, t, v, alphas, cd_par_area_m2):
     """Wing CL, CD, L/D vs root alpha, valid until the first station reaches its clmax (linear lifting line)."""
     S = pf.area
     sd = section_slopes(pf, sec, camber, t, v)
@@ -546,22 +634,25 @@ def mass_to_move_cg(total_mass, x_cg, x_target, x_ballast):
 
 
 # --------------------------------------------------------------------------
-# 6. ML-based airfoil search + rule-based advice
+# 6. Model-based airfoil search + rule-based advice
 # --------------------------------------------------------------------------
-def search_airfoils(sec: Surrogate, cl_req, re, thickness_options=(0.08, 0.10, 0.12, 0.14), margin=1.3):
-    """Evaluate a NACA-style grid with the surrogate (ONE batched call): lowest CD at cl_req subject to clmax >= margin*cl_req.
+def search_airfoils(sec, cl_req, re, thickness_options=(0.08, 0.10, 0.12, 0.14), margin=1.3):
+    """Evaluate a NACA-style grid with the section model: lowest CD at cl_req subject to clmax >= margin*cl_req.
     Sections thinner than 8% are excluded: hard to build in balsa/foam and prone to laminar bubbles at model Reynolds numbers."""
     alphas = np.arange(-4.0, 18.1, 1.0)
-    combos, blocks = [], []
+    combos, cams = [], []
     for m in (0.0, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08):
         for p in ((0.4,) if m == 0 else (0.2, 0.3, 0.4, 0.5, 0.6)):
             cam = naca_camber(m, p)
-            h, a0 = cam.y(FEATURE_X), thin_airfoil_alpha0(cam)
             for t in thickness_options:
-                combos.append((m, p, t))
-                blocks.append(make_features(h, t, alphas, re, a0))
-    cl_all, cd_all, _ = sec.predict_many(np.vstack(blocks))
-    cl_all, cd_all = cl_all.reshape(len(combos), -1), cd_all.reshape(len(combos), -1)
+                combos.append((m, p, t)); cams.append((cam, t))
+    if isinstance(sec, Surrogate):                    # tree model: ONE batched call on stacked feature rows
+        blocks = [make_features(cam.y(FEATURE_X), t, alphas, re, thin_airfoil_alpha0(cam)) for cam, t in cams]
+        cl_all, cd_all, _ = sec.predict_many(np.vstack(blocks))
+        cl_all, cd_all = cl_all.reshape(len(combos), -1), cd_all.reshape(len(combos), -1)
+    else:                                             # direct physics model: one call per airfoil
+        out = [sec.predict(cam, t, alphas, re) for cam, t in cams]
+        cl_all, cd_all = np.array([o[0] for o in out]), np.array([o[1] for o in out])
     rows = []
     for (m, p, t), cl, cd in zip(combos, cl_all, cd_all):
         i_max = int(np.argmax(cl)); clmax = cl[i_max]
@@ -642,12 +733,12 @@ def make_suggestions(ctx: dict):
     if best is not None:
         gain = (ctx["cd_sec_now"] - best["cd"]) / ctx["cd_sec_now"] * 100
         if gain > 5:
-            out.append(("info", "ML search: a better section exists for this flight condition",
+            out.append(("info", "Airfoil search: a better section exists for this flight condition",
                         f"Camber {best['m']*100:.0f}% at {best['p']*100:.0f}% chord, thickness {best['t']*100:.0f}% is predicted to cut section drag "
                         f"by about {gain:.0f}% at the same lift (stall margin kept at least 1.3x). This optimises CRUISE drag only: a flatter section usually "
                         f"has a higher stall speed and worse slow-flight/launch behaviour. Treat as a hypothesis and verify on a test glide."))
         else:
-            out.append(("good", "Section choice is near the ML-search optimum", "No NACA-style section on the grid beats it by more than 5% at this flight condition."))
+            out.append(("good", "Section choice is near the airfoil-search optimum", "No NACA-style section on the grid beats it by more than 5% at this flight condition."))
     return out
 
 

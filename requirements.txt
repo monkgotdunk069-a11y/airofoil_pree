@@ -6,5 +6,6 @@ plotly
 scikit-learn
 joblib
 matplotlib
-# only needed to RE-TRAIN the model (generates the labelled data); the app itself does not need it
+# section aerodynamics (the app calls it directly). Without it the app falls back to the trained surrogate in models/.
+# It is also what train_model.py uses to generate labels.
 neuralfoil

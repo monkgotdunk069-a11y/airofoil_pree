@@ -3,7 +3,7 @@
 Input a wing's **camber shape, thickness, span, chords, washout, mass layout** and get **lift, drag, L/D,
 stall speed, centre of gravity, static margin**, plots, a **3-D model of the whole aircraft** (orbit, fly-around, X-ray of components, ribs, three-view drawing), a **3-D airflow animation**, printable **rib templates** (SVG / CSV, true size), and design suggestions.
 
-`model_report.ipynb` explains the algorithm, the data source, the performance table and the limits, with outputs included.
+`validation_uiuc.ipynb` compares the section model with real wind-tunnel data and explains why the app uses NeuralFoil directly. `model_report.ipynb` documents the gradient-boosting surrogate (algorithm, data source, performance table, limits), which is now the fallback.
 
 `aero_viz.py` builds the aircraft picture. Wing, tail size, section, CG and neutral point come from your inputs; the fuselage shape, fin size, canopy and prop diameter are display defaults, not analysed.
 
@@ -11,8 +11,8 @@ stall speed, centre of gravity, static margin**, plots, a **3-D model of the who
 
 ```powershell
 pip install -r requirements.txt
-python train_model.py        # once, ~6 min: builds data, trains and validates the ML surrogate
-streamlit run app.py
+streamlit run app.py         # uses NeuralFoil for section aerodynamics
+python train_model.py        # OPTIONAL, ~6 min: trains the fallback surrogate (used only if neuralfoil is not installed)
 ```
 
 ## How it works (four layers, each testable on its own)
@@ -20,11 +20,12 @@ streamlit run app.py
 | Layer | File | What it does | How it is checked |
 |---|---|---|---|
 | Panel method | `aero_core.py` | Inviscid 2-D flow: Cp, streamlines for the animation | `python aero_core.py` compares with thin-airfoil theory (lift slope 6.88 vs 6.86 /rad, alpha_L0 = -2.08 deg, CM = -0.055 for NACA 2412) |
-| ML surrogate | `train_model.py` | Gradient boosting: section CL, CD, CM from camber, thickness, alpha, Re | Split by airfoil (no leakage), compared with hand-theory baselines, error analysis by alpha and Re |
+| Section model | `aero_core.py` (`NeuralFoilSection`) | **NeuralFoil** called directly on the airfoil built from your camber + thickness: section CL, CD, CM | Compared with 8,155 UIUC wind-tunnel points (`validation_uiuc.ipynb`); symmetry, zero-lift angle and batching checked in `test_physics.py` |
+| Fallback surrogate | `train_model.py` | Gradient boosting that imitates NeuralFoil; used automatically if `neuralfoil` is not installed | Split by airfoil (no leakage), compared with hand-theory baselines, error analysis by alpha and Re |
 | Lifting line | `aero_core.py` | 3-D wing: CL, induced drag, span loading, tip-stall check | `python test_physics.py`: elliptical planform gives e = 1.0000 and the exact lift slope; Helmbold check for a rectangular wing |
 | Balance | `aero_core.py` | CG from components, neutral point, static margin, tail trim load | CG arithmetic and ballast maths unit-tested; formulas are standard textbook (neutral point with tail and downwash) |
 
-## Validation results (unseen test airfoils, split by airfoil)
+## Surrogate results (the fallback model; unseen test airfoils, split by airfoil)
 
 | Target | ML R² | Hand-theory baseline R² | Note |
 |---|---|---|---|
@@ -34,6 +35,27 @@ streamlit run app.py
 
 About 29% of the generated rows were dropped because the teacher flagged low confidence (a fresh 4000-row check in `model_report.ipynb` found the drop rate highest at high angles of attack, about 53% at 14-19 deg, and at Re of roughly 0.8-1.5e5, about 43%),
 so those regimes are **not** validated.
+
+## Validation against real wind-tunnel data
+
+The table above compares the surrogate with its own teacher (NeuralFoil). `validation_uiuc.ipynb` compares both with **measurements**:
+UIUC Low-Speed Airfoil Tests, Vols 1-3 (Selig et al., SoarTech Publications), 8,155 points on 73 airfoils at Re about 4e4-5e5.
+Data is not in this repo (GPL-licensed, free to download; see the notebook). `uiuc_data.py` parses it and `validate_uiuc.py` runs the comparison.
+
+Pass criteria were fixed before the first run. In the cruise band (measured CL 0.2-0.9, Re >= 1e5), median error:
+
+| Quantity | Criterion | Surrogate | NeuralFoil as used in the app | 
+|---|---|---|---|
+| CL | abs error <= 0.08 | 0.099 **fail** | 0.081 (misses by 0.0005; over-predicts lift by about 0.07) |
+| CD | rel error <= 25% | 8.3% pass | 9.8% pass |
+| CM (Vol 3 only) | abs error <= 0.02 | 0.012 pass* | 0.012 pass* |
+
+\* moment reference point unconfirmed; both have bad tails.
+
+Design-relevant checks: ranking airfoils by best L/D has Spearman **0.83** for NeuralFoil given only camber + thickness (all the app knows;
+0.95 with full real coordinates) against **0.63** for the surrogate, so **the app was switched to call NeuralFoil directly**. Zero-lift
+angle error is 0.57 deg mean absolute (surrogate 0.64; thin-airfoil theory 1.23). Treat predicted L/D and sink rate as optimistic, and the
+airfoil *search* as a suggestion. This validates the **section** model only, not the whole aircraft.
 
 ## Limits
 Training labels come from NeuralFoil (XFOIL-trained), not a wind tunnel. Fuselage and tail drag are user estimates.
