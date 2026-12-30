@@ -3,7 +3,7 @@ train_model.py -- build the dataset and train the section-aerodynamics surrogate
 ================================================================================
 
 Data source ("teacher"): NeuralFoil (a neural network trained on many thousands of XFOIL runs,
-Sharpe & Hansman 2023).  It is used ONLY here, offline, to label airfoils with viscous
+Peter Sharpe's NeuralFoil project; check its page for the exact citation).  It is used ONLY here, offline, to label airfoils with viscous
 CL / CD / CM.  The app itself needs only scikit-learn.
 
 Honest limitations

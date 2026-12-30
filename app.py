@@ -767,7 +767,7 @@ if view == V_ML:
     st.markdown("""
 **Known limits (be honest about these in your report)**
 - The labels are XFOIL-like predictions, **not wind-tunnel data**. Below Re ≈ 1×10⁵ real laminar separation bubbles are hard to predict even for XFOIL.
-- **Survivorship caveat:** about 29% of generated rows were dropped because the teacher reported low confidence (analysis_confidence < 0.7). Those are likely the hardest cases (deep stall, very low Re), so the flat error-vs-alpha chart above is measured only on the easier cases the teacher was sure about. Treat post-stall and Re < 5×10⁴ results as unvalidated.
+- **Survivorship caveat:** about 29% of generated rows were dropped because the teacher reported low confidence (analysis_confidence < 0.7). A fresh check (see model_report.ipynb) found most were dropped at high angles of attack (about half of the 14-19° rows) and at Re of roughly 0.8-1.5×10⁵, so the flat error-vs-alpha chart above is measured only on cases the teacher was sure about. Treat high-angle (near-stall) results as unvalidated.
 - The model has only seen smooth camber lines up to 9% and thickness 4-18%. The app warns when you leave that range.
 - It does not know about surface roughness, balsa sheeting steps, flaps, or turbulators.
 

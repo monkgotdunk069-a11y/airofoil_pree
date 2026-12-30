@@ -3,6 +3,8 @@
 Input a wing's **camber shape, thickness, span, chords, washout, mass layout** and get **lift, drag, L/D,
 stall speed, centre of gravity, static margin**, plots, a **3-D model of the whole aircraft** (orbit, fly-around, X-ray of components, ribs, three-view drawing), a **3-D airflow animation**, printable **rib templates** (SVG / CSV, true size), and design suggestions.
 
+`model_report.ipynb` explains the algorithm, the data source, the performance table and the limits, with outputs included.
+
 `aero_viz.py` builds the aircraft picture. Wing, tail size, section, CG and neutral point come from your inputs; the fuselage shape, fin size, canopy and prop diameter are display defaults, not analysed.
 
 ## Run
@@ -30,7 +32,7 @@ streamlit run app.py
 | CD | 0.982 (median error 5.4%) | -0.31 (flat-plate formula) | modelled in log10 |
 | CM | 0.986 (MAE 0.0067) | -0.004 (constant) | |
 
-About 29% of the generated rows were dropped because the teacher flagged low confidence (probably deep stall and very low Re),
+About 29% of the generated rows were dropped because the teacher flagged low confidence (a fresh 4000-row check in `model_report.ipynb` found the drop rate highest at high angles of attack, about 53% at 14-19 deg, and at Re of roughly 0.8-1.5e5, about 43%),
 so those regimes are **not** validated.
 
 ## Limits
