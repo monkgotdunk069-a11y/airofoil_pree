@@ -1,0 +1,10 @@
+streamlit>=1.50
+numpy
+scipy
+pandas
+plotly
+scikit-learn
+joblib
+matplotlib
+# only needed to RE-TRAIN the model (generates the labelled data); the app itself does not need it
+neuralfoil
