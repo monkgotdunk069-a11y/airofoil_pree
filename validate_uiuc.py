@@ -27,11 +27,11 @@ def _models():
     return ac.Surrogate()
 
 
-def build(vols=(1, 2, 3), verbose=True):
+def build(vols=(1, 2, 3), verbose=True, source="uiuc"):
     import neuralfoil as nf
     sec = _models()
     r = sec.meta["ranges"]
-    pts, airfoils, skipped = ud.load(vols)
+    pts, airfoils, skipped = ud.load_soartech8() if source == "soartech8" else ud.load(vols)
     df = pd.DataFrame(pts)
     shapes = {}
     for key, c in airfoils.items():
@@ -113,7 +113,7 @@ def summarise(df):
             e = (d.loc[ok, col] - d.loc[ok, "cl"])
             rows.append(dict(quantity="CL", subset=sname, predictor=pname, n=int(ok.sum()),
                              median=float(e.abs().median()), p90=float(e.abs().quantile(.9)), bias=float(e.median())))
-    subsets_cm = {"all": cm, "cruise band": cm[cruise_mask(cm)], "outside cruise band": cm[~cruise_mask(cm)]}
+    subsets_cm = {"all": cm, "cruise band": cm[cruise_mask(cm)], "outside cruise band": cm[~cruise_mask(cm)]} if len(cm) else {}
     for sname, d in subsets_cm.items():
         for pname, col in (("surrogate", "cm_s"), ("NeuralFoil (app-style shape)", "cm_na"), ("NeuralFoil", "cm_nf")):
             ok = d[col].notna()
@@ -171,6 +171,8 @@ def verdict(tab):
     out = []
     for q, lim, kind in (("CL", CRITERIA["CL_abs"], "abs"), ("CD", CRITERIA["CD_rel"], "rel"),
                          ("CM", CRITERIA["CM_abs"], "abs")):
+        if q == "CM" and not len(tab[tab.quantity == "CM"]):
+            continue
         for p in ("surrogate", "NeuralFoil (app-style shape)", "NeuralFoil"):
             r = row(q, p)
             out.append(dict(quantity=q, predictor=p, n=int(r.n), median_error=float(r["median"]), limit=lim,

@@ -302,7 +302,7 @@ def aircraft_figure(af, scheme="NCC blue & white", show_ribs=True, rib_spacing=0
     pause = dict(label="⏸ Pause", method="animate", args=[[None], dict(frame=dict(duration=0, redraw=False), mode="immediate", transition=dict(duration=0))])
     fig.update_layout(
         scene=scene, height=height, margin=dict(l=0, r=0, t=0, b=0), showlegend=False,
-        paper_bgcolor="#e6f0fb",
+        paper_bgcolor="#F1F5FB",
         updatemenus=[
             dict(type="buttons", showactive=False, x=0.01, y=0.99, xanchor="left", yanchor="top", direction="right", buttons=[play, pause],
                  bgcolor="white", bordercolor="#c9d3e3", font=dict(color=INK)),

@@ -1,5 +1,5 @@
 """
-aero_core.py  --  physics + section-model wrapper for the NCC Aeromodelling Analyzer
+aero_core.py  --  physics + section-model wrapper for AeroPredict
 =========================================================================
 
 Layers (each one can be checked independently):
@@ -274,6 +274,7 @@ def make_features(camber_h, t, alpha_deg, re, a0_thin):
 class Surrogate:
     """Section aerodynamics from the trained model: CL, CD, CM(c/4) vs (shape, alpha, Re)."""
     name = "ML surrogate (gradient-boosted trees)"
+    is_neuralfoil = False
 
     def __init__(self, path=MODEL_PATH):
         import joblib
@@ -317,6 +318,13 @@ class Surrogate:
         return msgs
 
 
+# Lift calibration: NeuralFoil over-predicts section CL against wind-tunnel data. A single scale factor, fitted on UIUC
+# Vols 1-3 (calibrate_lift.py, chosen by leave-airfoil-out CV) and then tested once on the independent Princeton data
+# (SoarTech 8), cut the cruise-band median CL error from 0.087 to 0.049 (-44 %). See study_calibration.py / the paper.
+# Side effect: maximum lift is also scaled, so predicted stall speed rises about 5 % (the conservative direction).
+CALIBRATED_LIFT_SCALE = 0.91
+
+
 class NeuralFoilSection:
     """Section aerodynamics from NeuralFoil called directly on the airfoil built from the user's camber line
     (camber + NACA-4 thickness distribution).  Same interface as Surrogate, so the 3-D layers do not care which is used.
@@ -327,16 +335,21 @@ class NeuralFoilSection:
     It is NOT wind-tunnel truth: it over-predicts lift by roughly 0.07 in the cruise band, which is inherited
     from NeuralFoil (the same bias is present with the full real coordinates).
     """
-    name = "NeuralFoil (direct)"
     CONF_MIN = 0.7          # same analysis_confidence threshold the training data was filtered with
+    is_neuralfoil = True    # duck-typing flag: isinstance() breaks for objects cached across a module reload
 
-    def __init__(self, model_size="large"):
+    def __init__(self, model_size="large", lift_scale=1.0):
         import neuralfoil as nf          # raises ImportError if not installed -> caller falls back
         self._nf = nf
         self.model_size = model_size
+        self.lift_scale = float(lift_scale)      # 1.0 = raw NeuralFoil; CALIBRATED_LIFT_SCALE = wind-tunnel-calibrated lift
         # Range the app was CHECKED on (UIUC data covers Re 4e4-5e5); NeuralFoil itself accepts more.
         self.meta = {"ranges": dict(max_camber=0.09, t=(0.04, 0.18), re=(3e4, 6e5), alpha=(-6.0, 18.0))}
         self._cache = {}
+
+    @property
+    def name(self):
+        return "NeuralFoil (lift-calibrated)" if self.lift_scale != 1.0 else "NeuralFoil (direct)"
 
     def _coords(self, camber: Camber, t):
         key = (round(float(t), 6), tuple(np.round(camber.y(np.linspace(0.0, 1.0, 41)), 7)))
@@ -358,7 +371,7 @@ class NeuralFoilSection:
 
     def predict(self, camber: Camber, t, alpha_deg, re):
         res, shp = self._run(camber, t, alpha_deg, re)
-        return (np.asarray(res["CL"]).reshape(shp), np.maximum(np.asarray(res["CD"]).reshape(shp), 1e-4),
+        return (self.lift_scale * np.asarray(res["CL"]).reshape(shp), np.maximum(np.asarray(res["CD"]).reshape(shp), 1e-4),
                 np.asarray(res["CM"]).reshape(shp))
 
     def predict_grid(self, camber: Camber, t, alphas, res):
@@ -390,13 +403,19 @@ class NeuralFoilSection:
         return msgs
 
 
-def load_section_model(prefer="neuralfoil"):
-    """Default section model: NeuralFoil called directly. Falls back to the trained surrogate if neuralfoil is not installed."""
+NEURALFOIL_ERROR = None      # why the last NeuralFoil load failed (None = it loaded), shown in the app when the fallback is used
+
+
+def load_section_model(prefer="neuralfoil", lift_scale=1.0):
+    """Default section model: NeuralFoil called directly. Falls back to the trained surrogate if neuralfoil cannot be imported."""
+    global NEURALFOIL_ERROR
     if prefer == "neuralfoil":
         try:
-            return NeuralFoilSection()
-        except ImportError:
-            pass
+            m = NeuralFoilSection(lift_scale=lift_scale)
+            NEURALFOIL_ERROR = None
+            return m
+        except ImportError as e:
+            NEURALFOIL_ERROR = f"{type(e).__name__}: {e}"
     if os.path.exists(MODEL_PATH):
         return Surrogate()
     raise RuntimeError("No section model available: `pip install neuralfoil` (recommended) or run `python train_model.py`.")
@@ -646,7 +665,7 @@ def search_airfoils(sec, cl_req, re, thickness_options=(0.08, 0.10, 0.12, 0.14),
             cam = naca_camber(m, p)
             for t in thickness_options:
                 combos.append((m, p, t)); cams.append((cam, t))
-    if isinstance(sec, Surrogate):                    # tree model: ONE batched call on stacked feature rows
+    if hasattr(sec, "predict_many"):                  # tree model: ONE batched call on stacked feature rows
         blocks = [make_features(cam.y(FEATURE_X), t, alphas, re, thin_airfoil_alpha0(cam)) for cam, t in cams]
         cl_all, cd_all, _ = sec.predict_many(np.vstack(blocks))
         cl_all, cd_all = cl_all.reshape(len(combos), -1), cd_all.reshape(len(combos), -1)

@@ -126,6 +126,12 @@ def main():
         co = ac.airfoil_coordinates(cam3, 0.10, n=80)[0]
         ref = nf.get_aero_from_coordinates(co, A, R_, model_size="large")
         ok &= check("wrapper vs direct NeuralFoil, max |dCL|", float(np.abs(batch[0] - ref["CL"]).max()), 0.0, 1e-9)
+        # lift calibration: scales CL exactly, leaves CD and CM alone
+        cal_sec = ac.NeuralFoilSection(lift_scale=ac.CALIBRATED_LIFT_SCALE)
+        raw, scl = nfs.predict(cam3, 0.10, A, R_), cal_sec.predict(cam3, 0.10, A, R_)
+        ok &= check("calibrated CL / raw CL (mean ratio)", float(np.mean(scl[0][np.abs(raw[0]) > 0.1] / raw[0][np.abs(raw[0]) > 0.1])), ac.CALIBRATED_LIFT_SCALE, 1e-9)
+        ok &= check("calibration leaves CD unchanged, max |dCD|", float(np.abs(scl[1] - raw[1]).max()), 0.0, 1e-12)
+        ok &= check("calibration leaves CM unchanged, max |dCM|", float(np.abs(scl[2] - raw[2]).max()), 0.0, 1e-12)
         # the full 3-D chain runs on it and gives sane numbers
         pf = ac.Planform(span=1.2, c_root=0.2, c_tip=0.14)
         W = 0.9 * ac.G

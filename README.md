@@ -1,4 +1,6 @@
-# NCC Aeromodelling Analyzer
+# AeroPredict
+
+*Aerodynamic and stability prediction for model aircraft.* Built for NCC Air Wing aeromodelling.
 
 Input a wing's **camber shape, thickness, span, chords, washout, mass layout** and get **lift, drag, L/D,
 stall speed, centre of gravity, static margin**, plots, a **3-D model of the whole aircraft** (orbit, fly-around, X-ray of components, ribs, three-view drawing), a **3-D airflow animation**, printable **rib templates** (SVG / CSV, true size), and design suggestions.
@@ -11,9 +13,14 @@ stall speed, centre of gravity, static margin**, plots, a **3-D model of the who
 
 ```powershell
 pip install -r requirements.txt
-streamlit run app.py         # uses NeuralFoil for section aerodynamics
-python train_model.py        # OPTIONAL, ~6 min: trains the fallback surrogate (used only if neuralfoil is not installed)
+python -m streamlit run app.py   # run from this folder; uses NeuralFoil for section aerodynamics
+python train_model.py            # OPTIONAL, ~6 min: trains the fallback surrogate (used only if neuralfoil is not installed)
 ```
+
+Or double-click / run `run_app.bat`, which works from any folder.
+
+**If `streamlit run app.py` says "An Application Control policy has blocked this file":** Windows is blocking `streamlit.exe`, not Python.
+Use `python -m streamlit run app.py` (as above) or `run_app.bat`. Also make sure you are inside the `aeromodeler` folder (where `app.py` is).
 
 ## How it works (four layers, each testable on its own)
 
@@ -54,8 +61,40 @@ Pass criteria were fixed before the first run. In the cruise band (measured CL 0
 
 Design-relevant checks: ranking airfoils by best L/D has Spearman **0.83** for NeuralFoil given only camber + thickness (all the app knows;
 0.95 with full real coordinates) against **0.63** for the surrogate, so **the app was switched to call NeuralFoil directly**. Zero-lift
-angle error is 0.57 deg mean absolute (surrogate 0.64; thin-airfoil theory 1.23). Treat predicted L/D and sink rate as optimistic, and the
+angle error is 0.57 deg mean absolute (surrogate 0.64; thin-airfoil theory 1.23). Lift bias mainly shifts cruise angle, stall speed and static margin; NeuralFoil's section drag is about 4-6% low in the cruise band, so predicted L/D and sink rate are mildly optimistic. Treat the
 airfoil *search* as a suggestion. This validates the **section** model only, not the whole aircraft.
+
+## Independent check and lift calibration (Princeton data)
+
+`study_calibration.py` runs a pre-registered study end to end. A one-parameter lift scale was fitted on UIUC data only (chosen over an angle offset by
+leave-airfoil-out cross-validation), frozen, and tested once on a different tunnel and era (SoarTech 8 / Princeton 1987-88, 3,630 points, 51 airfoils).
+The rule was written into `calibrate_lift.py` before any Princeton prediction was computed.
+
+| | Uncorrected | With CL x 0.91 |
+|---|---|---|
+| Princeton, cruise band, median abs CL error | 0.087 | 0.049 (-44%) |
+| Princeton, all points | 0.092 | 0.062 (-33%) |
+
+Side effects, stated plainly: maximum lift is also 9% lower (predicted stall speed about +5%; evidence on real CLmax is mixed); at Re below 1e5 the
+correction slightly over-corrects; and on Princeton thin-airfoil theory was already competitive for cruise lift (0.062). The switch is in the app sidebar
+(Model) and is on by default.
+
+## Research paper
+
+`paper/AeroPredict_paper.docx` (editable) and `paper/AeroPredict_paper.pdf` document the method, both validations, the ranking analysis, the calibration,
+the limitations and the interface, with 9 figures and 3 tables. `python make_paper_figures.py` then `python make_paper.py` regenerate everything from the
+result files. Fill in the author block and verify every reference before submission.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `app.py`, `ui.py` | The AeroPredict interface and its design system |
+| `aero_core.py` | Physics, section models (`NeuralFoilSection`, `Surrogate`), lifting line, balance, search |
+| `uiuc_data.py`, `validate_uiuc.py` | Loaders and comparison code for UIUC and Princeton data |
+| `calibrate_lift.py`, `study_calibration.py` | The calibration protocol and the study runner |
+| `validation_uiuc.ipynb`, `model_report.ipynb` | Validation notebook; documentation of the fallback surrogate |
+| `test_physics.py` | 26 checks |
 
 ## Limits
 Training labels come from NeuralFoil (XFOIL-trained), not a wind tunnel. Fuselage and tail drag are user estimates.

@@ -220,3 +220,90 @@ def section_shape(c, n=61):
     th = float(np.max(yu - yl))
     coords = np.column_stack([x, y])
     return xs, camber, th, coords
+
+
+# --------------------------------------------------------------------------------------------
+# SoarTech 8 / "Airfoils at Low Speeds" (Princeton, 1987-88): an independent tunnel and era.
+# Files: ALL.PD (CL, CD, alpha at each Re), ALL.DAP (as-measured coordinates), *.COR (design coordinates)
+# Only entries whose header is just the airfoil name are used ("UST", "F0", "NF3", "REPEAT", "GF1" ... are flap,
+# trip, Gurney or repeat variants and are excluded, same principle as the UIUC 'clean' filter).
+# --------------------------------------------------------------------------------------------
+ST8_DIR = os.path.join(ROOT, "soartech8", "stec8")
+
+
+def _st8_coords():
+    out = {}
+    # design coordinates: first line = name
+    for fn in sorted(os.listdir(ST8_DIR)):
+        if fn.upper().endswith(".COR"):
+            with open(os.path.join(ST8_DIR, fn), errors="replace") as f:
+                lines = [l for l in f.read().splitlines() if l.strip()]
+            pts = [fl for fl in (_floats(l) for l in lines[1:]) if fl and len(fl) == 2]
+            if len(pts) >= 20:
+                out[_norm(lines[0])] = dict(x=np.array([p[0] for p in pts]), y=np.array([p[1] for p in pts]),
+                                            file=fn, kind="design", rank=1)
+    # as-measured profiles (preferred, like '.dap' in the UIUC files)
+    with open(os.path.join(ST8_DIR, "ALL.DAP"), errors="replace") as f:
+        lines = f.read().splitlines()
+    cur, buf = None, []
+
+    def flush():
+        if cur and len(buf) >= 20:
+            out[cur] = dict(x=np.array([p[0] for p in buf]), y=np.array([p[1] for p in buf]),
+                            file="ALL.DAP", kind="tested", rank=0)
+    for l in lines:
+        fl = _floats(l) if l.strip() else None
+        if fl and len(fl) == 2:
+            buf.append(fl)
+        elif l.strip():
+            flush()
+            cur, buf = _norm(re.split(r"\s+profiler data", l, flags=re.I)[0]), []
+    flush()
+    return out
+
+
+def load_soartech8():
+    """-> (points, airfoils, skipped) in the same shape as load()."""
+    coords = _st8_coords()
+    with open(os.path.join(ST8_DIR, "ALL.PD"), errors="replace") as f:
+        lines = [l.rstrip() for l in f.read().splitlines()]
+    pts, airfoils, skipped = [], {}, dict(no_coords=set(), not_clean=0)
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("Airfoil"):
+            i += 1
+            continue
+        head = lines[i].split()[1:]
+        i += 2                                       # skip Builder line
+        nre = int(float(lines[i].split()[0])); i += 1
+        runs = []
+        for _ in range(nre):
+            re_ = float(lines[i].split()[0]); n = int(float(lines[i + 1].split()[0])); i += 2
+            rows = []
+            for k in range(n):
+                txt = re.sub(r"[\x00-\x1f]", "", lines[i + k])      # 1989 disk: stray control characters inside numbers
+                try:
+                    v = [float(t) for t in txt.split()[:3]]
+                    if len(v) == 3:
+                        rows.append(v)
+                        continue
+                except ValueError:
+                    pass
+                skipped["bad_rows"] = skipped.get("bad_rows", 0) + 1
+            i += n
+            runs.append((re_, np.array(rows).reshape(-1, 3)))
+        if len(head) != 1:
+            skipped["not_clean"] += 1
+            continue
+        hit = find_coords(coords, head[0])
+        if hit is None:
+            skipped["no_coords"].add((8, head[0]))
+            continue
+        key = _norm(head[0])
+        airfoils[(8, key)] = hit[1]
+        for re_, a in runs:
+            m = _upward(a[:, 2])
+            for cl, cd, al in a[m]:
+                pts.append(dict(vol=8, airfoil=key, comment="clean", re=re_, alpha=al, cl=cl, cd=cd,
+                                cm=np.nan, file="ALL.PD"))
+    return pts, airfoils, skipped
